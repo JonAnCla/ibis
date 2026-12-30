@@ -60,27 +60,6 @@ _UDF_INPUT_TYPE_MAPPING = {
 }
 
 
-def _keeps_duckdb_type(native: pa.DataType, target: pa.DataType) -> bool:
-    """Whether record batches keep DuckDB's type `native` instead of `target`.
-
-    DuckDB's type is kept where casting it to `target` could fail: pyarrow can't
-    cast intervals or unions, and a decimal with more decimal places than
-    `target`, as in some decimal products, can't be cast without losing digits.
-    """
-    import pyarrow as pa
-
-    if pa.types.is_union(native) or native == pa.month_day_nano_interval():
-        return True
-    if pa.types.is_decimal(native):
-        return pa.types.is_decimal(target) and native.scale > target.scale
-    # look inside lists, structs and maps, which have no fields in common with
-    # other types
-    return any(
-        _keeps_duckdb_type(native.field(i).type, target.field(i).type)
-        for i in range(min(native.num_fields, target.num_fields))
-    )
-
-
 class _Settings:
     def __init__(self, con: duckdb.DuckDBPyConnection) -> None:
         self.con = con
@@ -1421,8 +1400,8 @@ class Backend(
         writer = ibis.duckdb.from_connection(con.con.cursor())
         ```
 
-        Batches have the types that `to_pyarrow` returns, except for columns
-        holding an interval, a union, or a decimal with more decimal places than
+        Batches have the same types as `to_pyarrow` returns: those of `expr`,
+        except for intervals, unions, and decimals with more decimal places than
         the type of `expr`, as for some decimal products. Those keep DuckDB's
         type. `reader.schema` reports the types of the batches.
 
@@ -1470,14 +1449,7 @@ class Backend(
         # DuckDB's Arrow types don't always match the ibis schema, e.g. an
         # integer sum is a HUGEINT
         ibis_schema = table_expr.schema()
-        schema = pa.schema(
-            [
-                field.with_type(native.type)
-                if _keeps_duckdb_type(native.type, field.type)
-                else field
-                for field, native in zip(ibis_schema.to_pyarrow(), reader.schema)
-            ]
-        )
+        schema = DuckDBPyArrowData.result_schema(reader.schema, ibis_schema)
         if reader.schema == schema:
             return reader
 
@@ -1488,19 +1460,10 @@ class Backend(
             # pyarrow < 16 has no `cast`, and it can't cast every column
             pass
 
-        def cast_batches():
-            for batch in reader:
-                columns = [
-                    column
-                    if column.type == field.type
-                    else DuckDBPyArrowData.convert_column(column, dtype)
-                    for column, field, dtype in zip(
-                        batch.columns, schema, ibis_schema.types
-                    )
-                ]
-                yield pa.RecordBatch.from_arrays(columns, schema=schema)
-
-        return pa.ipc.RecordBatchReader.from_batches(schema, cast_batches())
+        return pa.ipc.RecordBatchReader.from_batches(
+            schema,
+            (DuckDBPyArrowData.convert_table(batch, ibis_schema) for batch in reader),
+        )
 
     def to_pyarrow(
         self,
@@ -1516,7 +1479,29 @@ class Backend(
         table = self._to_duckdb_relation(
             expr, params=params, limit=limit, **kwargs
         ).to_arrow_table()
+        # convert as a table first, as `to_pyarrow_batches` does
+        table = DuckDBPyArrowData.convert_table(table, expr.as_table().schema())
         return expr.__pyarrow_result__(table, data_mapper=DuckDBPyArrowData)
+
+    def to_polars(
+        self,
+        expr: ir.Expr,
+        /,
+        *,
+        params: Mapping[ir.Scalar, Any] | None = None,
+        limit: int | str | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        import polars as pl
+
+        from ibis.formats.pyarrow import PyArrowData
+
+        table_expr = expr.as_table()
+        table = self.to_pyarrow(table_expr, params=params, limit=limit, **kwargs)
+        # polars would silently round the decimals that `to_pyarrow` keeps, so
+        # cast to the ibis types here, which raises instead
+        table = PyArrowData.convert_table(table, table_expr.schema())
+        return expr.__polars_result__(pl.from_arrow(table))
 
     def execute(
         self,

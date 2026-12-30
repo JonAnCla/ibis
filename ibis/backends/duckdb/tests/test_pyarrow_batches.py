@@ -1,4 +1,4 @@
-"""Check the types and data returned by `to_pyarrow_batches`."""
+"""Check that `to_pyarrow` and `to_pyarrow_batches` return the same results."""
 
 from __future__ import annotations
 
@@ -64,6 +64,14 @@ def assert_batches_match_table(con, expr):
 
     assert pa.Table.from_batches(batches, schema=schema).equals(expected)
 
+    # a column or scalar is converted like the table holding it
+    if len(expected.columns) == 1:
+        column = expr.as_table()[0] if isinstance(expr, ibis.Table) else expr
+        result = con.to_pyarrow(column)
+        assert result.type == expected.schema.types[0]
+        values = [result] if isinstance(result, pa.Scalar) else result
+        assert [v.as_py() for v in values] == expected.column(0).to_pylist()
+
 
 @pytest.mark.parametrize(
     "build",
@@ -110,44 +118,44 @@ def test_batches_match_table(con, t, build):
 
 
 @pytest.mark.parametrize(
-    "build",
+    ("build", "expected"),
     [
         # ibis infers two decimal places for these, where DuckDB has four
-        param(lambda t: t.select(r=t.dec * t.dec), id="decimal-multiply"),
-        param(lambda t: t.agg(r=(t.dec * t.dec).sum()), id="sum-of-products"),
-        param(lambda t: t.agg(r=(t.dec * t.dec).collect()), id="array-of-products"),
+        param(
+            lambda t: t.select(r=t.dec * t.dec),
+            pa.decimal128(18, 4),
+            id="decimal-multiply",
+        ),
+        param(
+            lambda t: t.agg(r=(t.dec * t.dec).sum()),
+            pa.decimal128(38, 4),
+            id="sum-of-products",
+        ),
+        param(
+            lambda t: t.agg(r=(t.dec * t.dec).collect()),
+            pa.list_(pa.decimal128(18, 4)),
+            id="array-of-products",
+        ),
         param(
             lambda t: t.select(r=ibis.struct({"x": t.dec * t.dec})),
+            pa.struct([("x", pa.decimal128(18, 4))]),
             id="struct-of-product",
         ),
         param(
-            lambda t: t.select(
-                r=ibis.map(ibis.array([t.s]), ibis.array([t.dec * t.dec]))
-            ),
-            id="map-of-product",
+            lambda t: t.select(r=t.ts - t.ts),
+            pa.month_day_nano_interval(),
+            id="interval",
         ),
-        param(lambda t: t.select(r=t.ts - t.ts), id="interval"),
     ],
 )
-def test_products_and_intervals_keep_duckdb_types(con, t, build):
+def test_products_and_intervals_keep_duckdb_types(con, t, build, expected):
     expr = build(t)
 
-    with con.to_pyarrow_batches(expr) as reader:
-        schema = reader.schema
-        batches = list(reader)
-
-    con._run_pre_execute_hooks(expr)
-    native = con.con.sql(con.compile(expr.as_table())).to_arrow_table()
-
-    assert schema.names == native.schema.names
-    assert schema.types == native.schema.types
-    for batch in batches:
-        assert batch.schema.equals(schema)
-    assert pa.Table.from_batches(batches, schema=schema).equals(native.cast(schema))
+    assert_batches_match_table(con, expr)
+    assert con.to_pyarrow(expr).schema.types == [expected]
     # pandas can hold these values even where pyarrow can't cast them
     tm.assert_frame_equal(
-        pd.concat(con.to_pandas_batches(expr.as_table()), ignore_index=True),
-        con.execute(expr.as_table()),
+        pd.concat(con.to_pandas_batches(expr), ignore_index=True), con.execute(expr)
     )
 
 
@@ -226,26 +234,115 @@ def test_every_batch_is_cast(con):
     assert pa.Table.from_batches(batches).equals(con.to_pyarrow(expr))
 
 
+UNION = pa.union([pa.field("k", pa.int32())], mode="sparse")
+INTERVAL = pa.month_day_nano_interval()
+
+
 @pytest.mark.parametrize(
-    "query",
+    ("query", "expected"),
     [
-        param("SELECT union_value(k := 1) AS r", id="union"),
-        param("SELECT [INTERVAL 1 DAY] AS r", id="array-of-intervals"),
+        param("SELECT union_value(k := 1) AS r", UNION, id="union"),
+        param(
+            "SELECT [union_value(k := 1)] AS r", pa.list_(UNION), id="array-of-unions"
+        ),
+        param("SELECT INTERVAL 1 DAY AS r", INTERVAL, id="interval"),
+        param("SELECT NULL::INTERVAL AS r", INTERVAL, id="null-interval"),
+        param("SELECT INTERVAL 1 DAY AS r WHERE false", INTERVAL, id="no-rows"),
+        param(
+            "SELECT [INTERVAL 1 DAY] AS r",
+            pa.list_(INTERVAL),
+            id="array-of-intervals",
+        ),
+        param(
+            "SELECT [INTERVAL 1 DAY]::INTERVAL[1] AS r",
+            pa.list_(INTERVAL, 1),
+            id="fixed-size-array",
+        ),
+        param(
+            "SELECT {'i': INTERVAL 1 DAY} AS r",
+            pa.struct([("i", INTERVAL)]),
+            id="struct-of-interval",
+        ),
+        param(
+            "SELECT map(['k'], [INTERVAL 1 DAY]) AS r",
+            pa.map_(pa.string(), INTERVAL),
+            id="map-of-intervals",
+        ),
     ],
 )
-def test_uncastable_types_keep_duckdb_type(con, query):
-    # pyarrow can't cast these, so `to_pyarrow` fails on them
+def test_uncastable_types_keep_duckdb_type(con, query, expected):
+    expr = con.sql(query)
+
+    assert_batches_match_table(con, expr)
+    assert con.to_pyarrow(expr).schema.types == [expected]
+
+
+@pytest.mark.parametrize(
+    ("build", "expected"),
+    [
+        param(
+            lambda t: t.agg(s=t.k.sum(), p=(t.dec * t.dec).sum()).select(
+                r=lambda u: ibis.struct({"s": u.s, "p": u.p})
+            ),
+            pa.struct([("s", pa.int64()), ("p", pa.decimal128(38, 4))]),
+            id="struct",
+        ),
+        # not `ibis.array`, which casts to the ibis type in SQL
+        param(
+            lambda t: (
+                t.agg(s=t.k.sum(), p=(t.dec * t.dec).sum())
+                .select(x=lambda u: ibis.struct({"s": u.s, "p": u.p}))
+                .agg(r=lambda u: u.x.collect())
+            ),
+            pa.list_(pa.struct([("s", pa.int64()), ("p", pa.decimal128(38, 4))])),
+            id="array-of-struct",
+        ),
+        param(
+            lambda t: t.select(
+                r=ibis.struct({"n": t.s.length(), "i": t.ts - t.ts})
+            ).limit(1),
+            pa.struct([("n", pa.int32()), ("i", pa.month_day_nano_interval())]),
+            id="length-and-interval",
+        ),
+    ],
+)
+def test_only_the_affected_fields_keep_duckdb_type(con, t, build, expected):
+    expr = build(t)
+
+    assert_batches_match_table(con, expr)
+    assert con.to_pyarrow(expr).schema.field("r").type == expected
+
+
+def test_bit_columns_raise_from_both(con):
+    expr = con.sql("SELECT '101'::BIT AS r")
+
+    with pytest.raises(pa.ArrowInvalid):
+        con.to_pyarrow(expr)
+    with pytest.raises(pa.ArrowInvalid):
+        con.to_pyarrow_batches(expr).read_all()
+
+
+def test_duplicate_column_names_raise_from_both(con):
+    # the ibis schema can only name `a` once, so a column mustn't go missing
+    expr = con.sql("SELECT 1 AS a, 2 AS a")
+
+    with pytest.raises(ValueError, match="Result has columns"):
+        con.to_pyarrow(expr)
+    with pytest.raises(ValueError, match="Result has columns"):
+        con.to_pyarrow_batches(expr)
+
+
+def test_to_polars_raises_rather_than_rounds(con, t):
+    pytest.importorskip("polars")
+
+    # 1.25 * 1.25 has more decimal places than the ibis type
+    with pytest.raises(pa.ArrowInvalid):
+        con.to_polars(t.select(r=t.dec * t.dec))
     with pytest.raises(pa.ArrowNotImplementedError):
-        con.to_pyarrow(con.sql(query))
-    native = con.con.sql(query).to_arrow_table()
+        con.to_polars(t.select(r=t.ts - t.ts))
 
-    with con.to_pyarrow_batches(con.sql(query)) as reader:
-        schema = reader.schema
-        batches = list(reader)
-
-    assert schema.types == native.schema.types
-    for batch in batches:
-        assert batch.schema.equals(schema)
+    result = con.to_polars(t.select(r=t.dec * t.k))
+    assert result.to_series().to_list() == [Decimal("1.25"), 5, Decimal("11.25")]
 
 
 def test_integer_sum_too_big_for_int64_raises(con):
