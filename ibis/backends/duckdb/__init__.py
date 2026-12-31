@@ -1400,10 +1400,11 @@ class Backend(
         writer = ibis.duckdb.from_connection(con.con.cursor())
         ```
 
-        Batches have the same types as `to_pyarrow` returns: those of `expr`,
-        except for intervals, unions, and decimals with more decimal places than
-        the type of `expr`, as for some decimal products. Those keep DuckDB's
-        type. `reader.schema` reports the types of the batches.
+        The batches have the same types as the result of `to_pyarrow`. For both
+        methods these are the types of `expr`, apart from intervals, unions, and
+        decimals with more decimal places than `expr`'s type (as in some decimal
+        products), which have DuckDB's type. `reader.schema` reports the types of
+        the batches.
 
         Parameters
         ----------
